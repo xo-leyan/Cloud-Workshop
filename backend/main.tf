@@ -89,7 +89,7 @@ resource "aws_apigatewayv2_api" "counter" {
   name          = "${local.prefix}-api"
   protocol_type = "HTTP"
 
-    # Lab 3: CORS. Browsers block a page from calling an API on another
+  # Lab 3: CORS. Browsers block a page from calling an API on another
   # address unless the API says "I trust that page". We trust only our site.
   cors_configuration {
     allow_origins = [var.site_url]

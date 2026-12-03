@@ -1,0 +1,148 @@
+# deploy.yml — Lab 4: the CI/CD pipeline, in two stages.
+#
+# Stage 1 "plan"  -> runs on every pull request AND every merge to main:
+#                    format, validate, plan, test build. Nothing changes in AWS.
+# Stage 2 "apply" -> merge to main only, and only after a person clicks
+#                    "Approve" on GitHub. It applies EXACTLY the plan from stage 1,
+#                    builds the React app with the live API address and uploads it.
+#
+# Like a test bench before you program the board: the plan is the simulation
+# report, and someone signs it off before the real hardware (AWS) is touched.
+
+name: deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write # lets GitHub get a short-lived AWS login (OIDC), no stored keys
+  contents: read
+
+concurrency: deploy # never run two deploys at once
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1: PLAN — a preview of what would change. Safe to run any time.
+  # ---------------------------------------------------------------------------
+  plan:
+    # The pipeline stays off until you save the AWS_ROLE_ARN repo variable
+    # (Lab 4). Before that, runs show as "skipped" instead of failing.
+    if: vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false # so terraform output -raw prints clean values
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: frontend/app/package-lock.json
+
+      - run: terraform fmt -check -recursive
+
+            # 1. Frontend: plan, and SAVE the plan to a file called tfplan
+      - run: terraform -chdir=frontend init -input=false
+      - run: terraform -chdir=frontend validate
+      - run: terraform -chdir=frontend plan -input=false -out=tfplan
+
+      # 2. Backend: told which website to trust, then plan and save
+      - run: echo "TF_VAR_site_url=$(terraform -chdir=frontend output -raw site_url)" >> "$GITHUB_ENV"
+      - run: terraform -chdir=backend init -input=false
+      - run: terraform -chdir=backend validate
+      - run: terraform -chdir=backend plan -input=false -out=tfplan
+
+      # 3. Show both plans on the run's summary page, where you click "Approve"
+      - name: Show the plans on the summary page
+        run: |
+          {
+            echo "## Frontend plan"
+            echo '```'
+            terraform -chdir=frontend show -no-color tfplan
+            echo '```'
+            echo "## Backend plan"
+            echo '```'
+            terraform -chdir=backend show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+                # 4. Test build of the React app: catches typos before anyone approves
+      - run: echo "VITE_API_URL=$(terraform -chdir=backend output -raw api_url)" >> "$GITHUB_ENV"
+      - run: npm ci
+        working-directory: frontend/app
+      - run: npm run build
+        working-directory: frontend/app
+
+      # 5. Hand the saved plans to stage 2 (merge to main only).
+      #    The Lambda zip goes too: the backend plan points at it.
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: plans
+          path: |
+            frontend/tfplan
+            backend/tfplan
+            backend/build/lambda.zip
+          retention-days: 1 # plans go stale quickly; don't keep them around
+
+            # ---------------------------------------------------------------------------
+  # Stage 2: APPLY — waits for a human "Approve" click, then changes AWS.
+  # ---------------------------------------------------------------------------
+  apply:
+    needs: plan # only after stage 1 passed
+    if: github.event_name == 'push'
+    # The "production" environment has a required reviewer (set up in Step 4),
+    # so this job pauses with a "Review deployments" button until you approve.
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: frontend/app/package-lock.json
+
+      # Get back the exact plans you approved
+      - uses: actions/download-artifact@v8
+        with:
+          name: plans
+
+      # 1. Apply the saved plans. No -auto-approve needed: applying a saved
+      #    plan file never asks, because you already approved it on GitHub.
+      - run: terraform -chdir=frontend init -input=false
+      - run: terraform -chdir=frontend apply -input=false tfplan
+      - run: terraform -chdir=backend init -input=false
+      - run: terraform -chdir=backend apply -input=false tfplan
+
+      # 2. App (React): the API address is baked in at build time
+      - run: echo "VITE_API_URL=$(terraform -chdir=backend output -raw api_url)" >> "$GITHUB_ENV"
+      - run: npm ci
+        working-directory: frontend/app
+      - run: npm run build
+        working-directory: frontend/app
+
+      # 3. Upload the built site to the website bucket
+      - run: aws s3 sync frontend/app/dist "s3://$(terraform -chdir=frontend output -raw bucket_name)" --delete
+
+      
